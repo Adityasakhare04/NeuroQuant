@@ -1,0 +1,16 @@
+Fitter Status : Successful - Fri Nov 13 15:47:23 2026
+Quartus Prime Version : 20.1.0 Build 711 06/05/2020 SJ Lite Edition
+Revision Name : digit_recog
+Top-level Entity Name : mnist_top
+Family : Cyclone IV E
+Device : EP4CE22F17C6
+Timing Models : Final
+Total logic elements : 610 / 22,320 ( 3 % )
+    Total combinational functions : 444 / 22,320 ( 2 % )
+    Dedicated logic registers : 453 / 22,320 ( 2 % )
+Total registers : 453
+Total pins : 8 / 154 ( 5 % )
+Total virtual pins : 0
+Total memory bits : 896 / 608,256 ( < 1 % )
+Embedded Multiplier 9-bit elements : 0 / 132 ( 0 % )
+Total PLLs : 0 / 4 ( 0 % )

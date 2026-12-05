@@ -1,0 +1,216 @@
+
+// =============================================================================
+//  mnist_top.v  —  Corrected quantized MNIST inference
+//
+//  Pipeline stages (state machine, one stage per clock):
+//    IDLE  →  POOL  →  DENSE1  →  DENSE2  →  ARGMAX  →  DONE
+//
+//  Fixes applied:
+//    1. Dense1 now reads from pooled[], not img[]
+//    2. Stages are sequenced via FSM to avoid pipeline data hazards
+//    3. Avg-pool rounding matches C++ (sum>=0 ? (sum+2)>>2 : (sum-2)>>2)
+//       FIX: Added parentheses to fix operator precedence bug (>>> vs +/-)
+//    4. ClampInt8 applied after Dense1 shift
+//    5. Shift parameters exposed as inputs (dense1_shift, dense2_shift)
+//    6. Blocking/non-blocking assignments corrected
+//    7. FIX: pred ARGMAX now uses blocking temp + single non-blocking assignment
+//           (previously multiple non-blocking <= in loop caused wrong pred)
+// =============================================================================
+
+module mnist_top (
+    input  wire        clk,
+    input  wire        rst_n,          // active-low reset
+    input  wire        start,          // pulse high for 1 cycle to begin inference
+    input  wire [6271:0] img_flat,     // 784 x int8 packed, LSB = pixel 0
+
+    // Shift parameters (match model_params_q8.txt values, default 8)
+    input  wire [4:0]  dense1_shift,   // range 0-30
+    input  wire [4:0]  dense2_shift,
+
+    output reg  [3:0]  pred,           // predicted digit 0-9
+    output reg         done            // pulses high for 1 cycle when pred is valid
+);
+
+    // =========================================================================
+    //  FSM states
+    // =========================================================================
+    localparam S_IDLE   = 3'd0;
+    localparam S_POOL   = 3'd1;
+    localparam S_DENSE1 = 3'd2;
+    localparam S_DENSE2 = 3'd3;
+    localparam S_ARGMAX = 3'd4;
+    localparam S_DONE   = 3'd5;
+
+    reg [2:0] state;
+
+    // =========================================================================
+    //  Unpack image:  img_flat[g*8 +: 8]  -> img[g]  (signed int8)
+    // =========================================================================
+    wire signed [7:0] img [0:783];
+
+    genvar g;
+    generate
+        for (g = 0; g < 784; g = g + 1) begin : UNPACK
+            assign img[g] = img_flat[g*8 +: 8];
+        end
+    endgenerate
+
+    // =========================================================================
+    //  Weights / biases  (loaded from hex files)
+    //  W1: [32][196] int8   -> flat index j*196+i
+    //  B1: [32]      int32
+    //  W2: [10][32]  int8   -> flat index j*32+i
+    //  B2: [10]      int32
+    // =========================================================================
+    reg signed [7:0]  W1 [0:6271];
+    reg signed [31:0] B1 [0:31];
+    reg signed [7:0]  W2 [0:319];
+    reg signed [31:0] B2 [0:9];
+
+    initial begin
+        $readmemh("W1.mem", W1);
+        $readmemh("B1.mem", B1);
+        $readmemh("W2.mem", W2);
+        $readmemh("B2.mem", B2);
+    end
+
+    // =========================================================================
+    //  Stage buffers
+    // =========================================================================
+    reg signed [7:0]  pooled  [0:195];
+    reg signed [7:0]  hidden  [0:31];
+    reg signed [31:0] logits  [0:9];
+
+    // =========================================================================
+    //  Loop counters (used as blocking vars inside FSM always block)
+    // =========================================================================
+    integer i, j, k;
+
+    // Temporaries
+    reg signed [31:0] sum;     // pool 4-pixel sum (needs 10 bits, use 32 for safety)
+    reg signed [31:0] acc;     // accumulator for dense layers
+    reg signed [31:0] shifted; // post-shift value before clamp
+    reg signed [31:0] mx;      // argmax running max
+    integer           best;    // argmax best index (blocking temp) — FIX #7
+
+    // =========================================================================
+    //  FSM
+    // =========================================================================
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= S_IDLE;
+            done  <= 1'b0;
+            pred  <= 4'd0;
+        end else begin
+            done <= 1'b0; // default: not done
+
+            case (state)
+
+                // ----- IDLE: wait for start pulse -----
+                S_IDLE: begin
+                    if (start)
+                        state <= S_POOL;
+                end
+
+                // ----- POOL: 2x2 average pool 28x28 -> 14x14 (196 values) -----
+                // FIX #3: parentheses added so division actually happens:
+                //   BEFORE: sum + 32'sd2 >>> 2  ==  sum + (32'sd2 >>> 2)  ==  sum + 0
+                //   AFTER:  (sum + 32'sd2) >>> 2  ==  correct rounding divide-by-4
+                S_POOL: begin
+                    k = 0;
+                    for (i = 0; i < 28; i = i + 2) begin
+                        for (j = 0; j < 28; j = j + 2) begin
+                            sum = $signed(img[i*28 + j])       +
+                                  $signed(img[(i+1)*28 + j])   +
+                                  $signed(img[i*28 + j+1])     +
+                                  $signed(img[(i+1)*28 + j+1]);
+
+                            // Rounding-aware arithmetic right shift by 2
+                            if (sum >= 0)
+                                pooled[k] <= (sum + 32'sd2) >>> 2;   //  FIX
+                            else
+                                pooled[k] <= (sum - 32'sd2) >>> 2;   //  FIX
+
+                            k = k + 1;
+                        end
+                    end
+                    state <= S_DENSE1;
+                end
+
+                // ----- DENSE1: fully-connected + ReLU + shift + clamp -----
+                S_DENSE1: begin
+                    for (j = 0; j < 32; j = j + 1) begin
+                        acc = B1[j];
+                        for (i = 0; i < 196; i = i + 1)
+                            acc = acc + ($signed(W1[j*196 + i]) * $signed(pooled[i]));
+
+                        // ReLU
+                        if (acc < 0)
+                            acc = 32'sd0;
+
+                        // Shift
+                        shifted = acc >>> dense1_shift;
+
+                        // ClampInt8 to [-128, 127]
+                        if      (shifted > 32'sd127)  hidden[j] <= 8'sd127;
+                        else if (shifted < -32'sd128) hidden[j] <= -8'sd128;
+                        else                          hidden[j] <= shifted[7:0];
+                    end
+                    state <= S_DENSE2;
+                end
+
+                // ----- DENSE2: fully-connected + shift (no ReLU, no clamp) -----
+                S_DENSE2: begin
+                    for (j = 0; j < 10; j = j + 1) begin
+                        acc = B2[j];
+                        for (i = 0; i < 32; i = i + 1)
+                            acc = acc + ($signed(W2[j*32 + i]) * $signed(hidden[i]));
+
+                        logits[j] <= acc >>> dense2_shift;
+                    end
+                    state <= S_ARGMAX;
+                end
+
+                // ----- ARGMAX: find digit with highest logit -----
+                // FIX #7: use blocking integer 'best' to track winner index,
+                //         then do a SINGLE non-blocking assignment to pred.
+                //         Previously multiple pred <= k[3:0] inside the loop
+                //         meant only the LAST scheduled write won, giving a
+                //         wrong (and always the same) prediction.
+                S_ARGMAX: begin
+                    mx   = logits[0];
+                    best = 0;                          //  blocking temp
+                    for (k = 1; k < 10; k = k + 1) begin
+                        if (logits[k] > mx) begin
+                            mx   = logits[k];
+                            best = k;                  //  blocking — tracks true max
+                        end
+                    end
+                    pred  <= best[3:0];                //  single non-blocking at end
+                    state <= S_DONE;
+                end
+
+                // ----- DONE: pulse done, return to idle -----
+                S_DONE: begin
+                    done  <= 1'b1;
+                    state <= S_IDLE;
+                end
+
+                default: state <= S_IDLE;
+
+            endcase
+        end
+    end
+
+    // =========================================================================
+    //  DEBUG (simulation only — remove before synthesis)
+    // =========================================================================
+    `ifdef SIM_DEBUG
+    always @(posedge clk) begin
+        if (state == S_DONE)
+            $display("[mnist_top] pooled[0]=%0d hidden[0]=%0d logit[0]=%0d pred=%0d",
+                     $signed(pooled[0]), $signed(hidden[0]), logits[0], pred);
+    end
+    `endif
+
+endmodule

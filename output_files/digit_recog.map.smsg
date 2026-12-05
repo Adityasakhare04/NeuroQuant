@@ -1,0 +1,1 @@
+Warning (10268): Verilog HDL information at mnist_top.v(48): always construct contains both blocking and non-blocking assignments File: /home/adi/neuro_quant/codes/mnist_top.v Line: 48
